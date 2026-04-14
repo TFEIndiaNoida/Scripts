@@ -207,6 +207,25 @@ class LogKeywordScanner:
             if 'ErroredWorker' in line or 'FailedJobWorker' in line:
                 return True
         
+        # Filter out ALL sidekiq INFO-level worker lifecycle events (start/done/finish)
+        # These are routine and contain keywords in class names, not actual errors
+        if '[INFO]' in line or 'INFO:' in line:
+            # Sidekiq worker start messages: "jid=... INFO: start"
+            if 'jid=' in line and 'INFO: start' in line and 'class=' in line:
+                return True
+            
+            # Sidekiq worker done messages: "jid=... INFO: done"
+            if 'jid=' in line and 'INFO: done' in line and ('class=' in line or 'elapsed=' in line):
+                return True
+            
+            # Rails logger worker messages: "[INFO] msg=Worker start worker=..."
+            if 'msg=Worker start worker=' in line:
+                return True
+            
+            # Rails logger worker messages: "[INFO] msg=Worker finish worker=..."
+            if 'msg=Worker finish worker=' in line:
+                return True
+        
         # Filter out vault INFO logs with "errored" status fields
         if '"@level":"info"' in line and '"errored":' in line:
             return True
@@ -254,14 +273,15 @@ class LogKeywordScanner:
         
         return False
     
-    def search_file(self, file_path, keyword, context_lines=3):
+    def search_file(self, file_path, keyword, context_lines=3, use_regex=False):
         """
         Search for keyword in a single log file (case-insensitive)
         
         Args:
             file_path: Path to the log file
-            keyword: Keyword to search for
+            keyword: Keyword to search for (can be regex pattern if use_regex=True)
             context_lines: Number of lines before/after to show (default: 3)
+            use_regex: If True, treat keyword as regex pattern (default: False)
             
         Returns:
             List of distinct matching lines with duplicate counts and context
@@ -270,6 +290,16 @@ class LogKeywordScanner:
         
         matches = {}  # Use dict to store normalized -> match info mapping
         keyword_lower = keyword.lower()
+        
+        # Compile regex pattern if needed
+        regex_pattern = None
+        if use_regex:
+            try:
+                regex_pattern = re.compile(keyword, re.IGNORECASE)
+            except re.error as e:
+                print(f"⚠️  Invalid regex pattern '{keyword}': {e}")
+                return []
+        
         before_buffer = deque(maxlen=context_lines)  # Rolling buffer of previous lines
         lines_after_match = 0  # Counter for lines after a match
         current_match_key = None  # Track which match we're collecting context for
@@ -282,8 +312,14 @@ class LogKeywordScanner:
             for line_num, line in enumerate(all_lines, start=1):
                 line_stripped = line.strip()
                 
-                # Case-insensitive search
-                if keyword_lower in line_stripped.lower():
+                # Perform search (regex or literal)
+                is_match = False
+                if use_regex:
+                    is_match = regex_pattern.search(line_stripped) is not None
+                else:
+                    is_match = keyword_lower in line_stripped.lower()
+                
+                if is_match:
                     # Filter out noise lines (browser requests, health checks)
                     if self._is_noise_line(line_stripped):
                         continue
@@ -323,12 +359,13 @@ class LogKeywordScanner:
         sorted_matches = sorted(matches.values(), key=lambda x: x['line_num'])
         return sorted_matches
     
-    def search_all_logs(self, keyword):
+    def search_all_logs(self, keyword, use_regex=False):
         """
         Search for keyword in all log files
         
         Args:
-            keyword: Keyword to search for
+            keyword: Keyword to search for (can be regex pattern if use_regex=True)
+            use_regex: If True, treat keyword as regex pattern (default: False)
             
         Returns:
             Dictionary with log file names as keys and matching lines as values
@@ -342,7 +379,8 @@ class LogKeywordScanner:
             print("❌ No log files found!")
             return {}
         
-        print(f"\n🔎 Searching for keyword: '{keyword}' (case-insensitive)\n")
+        search_type = "regex pattern" if use_regex else "keyword"
+        print(f"\n🔎 Searching for {search_type}: '{keyword}' (case-insensitive)\n")
         print("=" * 80)
         
         results = {}
@@ -350,7 +388,7 @@ class LogKeywordScanner:
         files_with_matches = 0
         
         for log_file in log_files:
-            matches = self.search_file(log_file, keyword)
+            matches = self.search_file(log_file, keyword, use_regex=use_regex)
             
             if matches:
                 files_with_matches += 1
@@ -480,15 +518,40 @@ def main():
         sys.exit(1)
     
     # Get keyword from user
-    keyword = input("\nEnter the keyword to search for: ").strip()
+    keyword = input("\nEnter the keyword or regex pattern to search for: ").strip()
     
     if not keyword:
-        print("❌ Error: Keyword cannot be empty!")
+        print("❌ Error: Search term cannot be empty!")
         sys.exit(1)
+    
+    # Ask if user wants to use regex
+    print("\nSearch options:")
+    print("  1. Literal string search (default)")
+    print("  2. Regex pattern search (supports | for OR, .* for wildcards, etc.)")
+    search_mode = input("\nSelect mode (1 or 2, press Enter for literal): ").strip()
+    
+    use_regex = (search_mode == '2')
+    
+    if use_regex:
+        print("\n💡 Regex tips:")
+        print("   - Use | for OR:  health|readiness|error  (NOT \\|)")
+        print("   - Use .* for wildcard:  error.*connection")
+        print("   - Use ^ for line start:  ^ERROR")
+        print("   - Use $ for line end:  timeout$")
+        
+        # Warn about common mistakes
+        if '\\|' in keyword:
+            print("\n⚠️  WARNING: Your pattern contains '\\|' (escaped pipe)")
+            print("   In Python regex, use | for OR, not \\|")
+            print(f"   Did you mean: {keyword.replace(chr(92)+'|', '|')}?")
+            fix = input("\n   Auto-fix this? (y/n): ").strip().lower()
+            if fix == 'y' or fix == 'yes':
+                keyword = keyword.replace('\\|', '|')
+                print(f"   ✅ Fixed pattern: {keyword}")
     
     # Create scanner and search
     scanner = LogKeywordScanner(search_path)
-    results = scanner.search_all_logs(keyword)
+    results = scanner.search_all_logs(keyword, use_regex=use_regex)
     
     # Ask if user wants to export results
     if results:
